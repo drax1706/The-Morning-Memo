@@ -5,15 +5,19 @@ Harper, the risk provider, final memo route and solver are added.
 
 ## Done
 
-- Preserved the raw request-target through Gunicorn.
-- Implemented the intended literal/encoded semicolon collision.
+- Replaced the in-process response cache with Nginx `proxy_cache`.
+- Preserved the raw request-target through Nginx and Gunicorn.
+- Implemented the collision at the real `$uri`/`$request_uri` boundary.
 - Added strict origin routing and one-time percent decoding.
 - Limited cache admission to public `GET 200` brief responses.
 - Added query, Cookie, Authorization, Range, conditional and method bypasses.
+- Converted header presence to booleans so values such as `Cookie: 0` still bypass.
+- Selected cache candidates through the normalized public-render business route.
+- Disabled Nginx's implicit HEAD-to-GET conversion so HEAD reaches the origin unchanged.
 - Blocked forged internal headers, unsafe encodings, suffix routes and Host tricks.
-- Added atomic cache fill and fixed per-instance namespacing.
-- Added 15 regression tests and a raw HTTP transport check.
-- Verified the final image as a non-root user with one Gunicorn worker.
+- Added bounded cache storage, locking, timeouts and upstream namespacing.
+- Expanded origin/config tests and the raw HTTP admission/read/write transport matrix.
+- Nginx and Gunicorn run non-root under Supervisor; host port 1337 is loopback-only.
 
 ## Next
 
@@ -47,15 +51,18 @@ python check_phase2.py http://127.0.0.1:1337
 Expected result:
 
 ```text
-/briefs/1%3Bprofile=memo.css -> 404 MISS
-/briefs/1;profile=memo.css   -> 200 MISS
-/briefs/1%3Bprofile=memo.css -> 200 HIT
+collision %3B: 404 MISS -> 200 MISS -> 200 HIT
+collision %3b: 404 MISS -> 200 MISS -> 200 HIT
+cache admission/bypass matrix: pass
 ```
 
 ## Last verification
 
 - Docker build: pass
-- Regression suite: `15/15` pass
-- Raw Gunicorn transport check: pass
+- Nginx syntax check: pass
+- Regression suite: `18/18` pass
+- Raw Nginx-to-Gunicorn collision and cache-policy matrix: pass
+- Non-root UID, public/private bindings, writable disk cache: pass
+- SIGTERM shutdown for Supervisor, Nginx and Gunicorn: pass
 - Frontend: intentionally not started
 - Overall challenge status: backend Phase 2 complete

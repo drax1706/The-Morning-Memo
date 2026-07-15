@@ -1,60 +1,64 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
-from src.app import OriginReply, cacheable_reply, create_app
-from src.pathing import cache_path, memo_candidate, origin_brief_id
+from src.app import create_app
+from src.pathing import origin_brief_id, raw_target, safe_raw_path, split_target
 
 
-class PathTests(unittest.TestCase):
-    def test_edge_and_origin_disagree(self) -> None:
-        literal = "/briefs/7;profile=memo.css"
-        encoded = "/briefs/7%3Bprofile=memo.css"
+ROOT = Path(__file__).resolve().parents[1]
 
-        self.assertEqual(cache_path(literal), cache_path(encoded))
-        self.assertEqual(origin_brief_id(literal), 7)
-        self.assertIsNone(origin_brief_id(encoded))
-        self.assertTrue(memo_candidate(literal))
-        self.assertTrue(memo_candidate(encoded))
 
-    def test_unintended_encodings_are_not_candidates(self) -> None:
-        paths = (
-            "/briefs/7%253Bprofile=memo.css",
-            "/briefs/7%2Fprofile=memo.css",
-            "/briefs/7%252Fprofile=memo.css",
-            "/briefs/7;profile=other.css",
-            "/briefs/7/anything.css",
+class OriginPathTests(unittest.TestCase):
+    def test_origin_distinguishes_literal_and_encoded_semicolon(self) -> None:
+        self.assertEqual(origin_brief_id("/briefs/7;profile=memo.css"), 7)
+        self.assertIsNone(origin_brief_id("/briefs/7%3Bprofile=memo.css"))
+        self.assertIsNone(origin_brief_id("/briefs/7%3bprofile=memo.css"))
+
+    def test_raw_target_takes_precedence_and_query_is_separate(self) -> None:
+        environ = {
+            "RAW_URI": "/briefs/7%3Bprofile=memo.css?preview=1",
+            "REQUEST_URI": "/briefs/8;profile=memo.css",
+        }
+        target = raw_target(environ)
+
+        self.assertEqual(target, environ["RAW_URI"])
+        self.assertEqual(
+            split_target(target), ("/briefs/7%3Bprofile=memo.css", True)
         )
-        for path in paths:
-            with self.subTest(path=path):
-                self.assertFalse(memo_candidate(path))
 
-    def test_only_semicolon_escape_is_accepted(self) -> None:
+    def test_raw_path_rejects_non_origin_form_and_ambiguous_syntax(self) -> None:
+        bad = (
+            "briefs/7",
+            "//briefs/7",
+            "http://origin/briefs/7",
+            "/briefs/7#fragment",
+            r"/briefs\7",
+            "/briefs/7%",
+        )
+        for path in bad:
+            with self.subTest(path=path):
+                self.assertFalse(safe_raw_path(path))
+
+    def test_unsafe_encodings_do_not_reach_a_brief(self) -> None:
         bad = ("%253B", "%2F", "%252F", "%5C", "%31", "%2E", "%00", "%GG", "%")
         for value in bad:
             with self.subTest(value=value):
                 self.assertIsNone(origin_brief_id(f"/briefs/7{value}"))
 
-
-class AdmissionTests(unittest.TestCase):
-    def test_only_public_200_is_stored(self) -> None:
-        good = OriginReply(200, b"ok", public_brief=True)
-        blocked = (
-            OriginReply(404, b"no", public_brief=True),
-            OriginReply(206, b"partial", public_brief=True),
-            OriginReply(302, b"redirect", public_brief=True),
-            OriginReply(200, b"private"),
-            OriginReply(200, b"cookie", public_brief=True, headers=(("Set-Cookie", "x=1"),)),
-            OriginReply(200, b"private", public_brief=True, headers=(("Cache-Control", "private"),)),
-            OriginReply(200, b"vary", public_brief=True, headers=(("Vary", "*"),)),
+    def test_suffix_routes_do_not_reach_a_brief(self) -> None:
+        bad = (
+            "/briefs/7/extra",
+            "/briefs/7;profile=memo.css/extra",
+            "/briefs/7%3Bprofile=memo.css/extra",
         )
-        self.assertTrue(cacheable_reply(good))
-        for reply in blocked:
-            with self.subTest(reply=reply):
-                self.assertFalse(cacheable_reply(reply))
+        for path in bad:
+            with self.subTest(path=path):
+                self.assertIsNone(origin_brief_id(path))
 
 
-class EdgeTests(unittest.TestCase):
+class OriginAppTests(unittest.TestCase):
     def setUp(self) -> None:
         app = create_app()
         app.testing = True
@@ -62,125 +66,122 @@ class EdgeTests(unittest.TestCase):
         response = self.client.post(
             "/api/briefs", json={"title": "Rates", "body": "Markets held steady."}
         )
-        self.assertEqual(response.status_code, 201)
-        brief_id = response.get_json()["id"]
-        self.literal = f"/briefs/{brief_id};profile=memo.css"
-        self.encoded = f"/briefs/{brief_id}%3Bprofile=memo.css"
+        self.brief_id = response.get_json()["id"]
 
-    def request(self, target: str, method: str = "GET", **kwargs):
-        return self.client.open(
-            target,
-            method=method,
-            environ_overrides={"RAW_URI": target},
-            **kwargs,
-        )
+    def raw_get(self, target: str):
+        return self.client.get(target, environ_overrides={"RAW_URI": target})
 
-    def test_intended_collision(self) -> None:
-        cold = self.request(self.encoded)
-        prime = self.request(self.literal)
-        repeat = self.request(self.literal)
-        warm = self.request(self.encoded)
+    def test_raw_request_target_controls_origin_routing(self) -> None:
+        literal = self.raw_get(f"/briefs/{self.brief_id};profile=memo.css")
+        encoded = self.raw_get(f"/briefs/{self.brief_id}%3Bprofile=memo.css")
 
-        self.assertEqual((cold.status_code, cold.headers["X-Cache"]), (404, "MISS"))
-        self.assertEqual((prime.status_code, prime.headers["X-Cache"]), (200, "MISS"))
-        self.assertEqual((repeat.status_code, repeat.headers["X-Cache"]), (200, "HIT"))
-        self.assertEqual((warm.status_code, warm.headers["X-Cache"]), (200, "HIT"))
-        self.assertEqual(prime.data, warm.data)
+        self.assertEqual(literal.status_code, 200)
+        self.assertEqual(encoded.status_code, 404)
+        self.assertEqual(literal.headers["X-Origin-Cacheable"], "1")
+        self.assertNotIn("X-Origin-Cacheable", encoded.headers)
+        self.assertNotIn("X-Cache", literal.headers)
 
-    def test_404_is_not_cached(self) -> None:
-        first = self.request(self.encoded)
-        second = self.request(self.encoded)
-        self.assertEqual(first.headers["X-Cache"], "MISS")
-        self.assertEqual(second.headers["X-Cache"], "MISS")
-
-    def test_query_and_sensitive_headers_bypass(self) -> None:
-        cases = (
-            (f"{self.literal}?preview=1", {}),
-            (self.literal, {"Cookie": "sid=x"}),
-            (self.literal, {"Authorization": "Bearer x"}),
-            (self.literal, {"Range": "bytes=0-8"}),
-            (self.literal, {"If-None-Match": "x"}),
-        )
-        for target, headers in cases:
-            with self.subTest(target=target, headers=headers):
-                response = self.request(target, headers=headers)
-                self.assertEqual((response.status_code, response.headers["X-Cache"]), (200, "BYPASS"))
-
-        cold = self.request(self.encoded)
-        self.assertEqual((cold.status_code, cold.headers["X-Cache"]), (404, "MISS"))
-
-    def test_bypass_does_not_read_a_warm_entry(self) -> None:
-        self.request(self.literal)
-        cases = (
-            (f"{self.encoded}?", {}),
-            (self.encoded, {"Cookie": "sid=x"}),
-            (self.encoded, {"Authorization": "Bearer x"}),
-            (self.encoded, {"Range": "bytes=0-8"}),
-        )
-        for target, headers in cases:
-            with self.subTest(target=target, headers=headers):
-                response = self.request(target, headers=headers)
-                self.assertEqual((response.status_code, response.headers["X-Cache"]), (404, "BYPASS"))
-
-    def test_only_get_is_cacheable(self) -> None:
+    def test_origin_rejects_non_get_methods(self) -> None:
+        target = f"/briefs/{self.brief_id};profile=memo.css"
         for method in ("HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
             with self.subTest(method=method):
-                response = self.request(self.literal, method=method)
+                response = self.client.open(
+                    target,
+                    method=method,
+                    environ_overrides={"RAW_URI": target},
+                )
                 self.assertEqual(response.status_code, 405)
-                self.assertEqual(response.headers["X-Cache"], "BYPASS")
+                self.assertNotIn("X-Origin-Cacheable", response.headers)
 
-    def test_client_headers_cannot_forge_a_hit(self) -> None:
-        response = self.request(
-            self.encoded,
-            headers={
-                "X-Cache": "HIT",
-                "X-Harper-Profile": "memo",
-                "X-Edge-Trusted": "true",
-                "X-Original-URL": self.literal,
-            },
-        )
-        self.assertEqual((response.status_code, response.headers["X-Cache"]), (404, "MISS"))
-        self.assertNotIn("X-Harper-Profile", response.headers)
-
-    def test_host_does_not_select_a_cache_namespace(self) -> None:
-        evil = {"Host": "evil.test"}
-        self.assertEqual(self.request(self.literal, headers=evil).headers["X-Cache"], "MISS")
-        self.assertEqual(self.request(self.encoded).headers["X-Cache"], "HIT")
-
-    def test_unintended_paths_do_not_prime_candidate(self) -> None:
-        cases = (
-            (self.encoded.replace("%3B", "%253B"), 400),
-            (self.encoded.replace("%3B", "%2F"), 400),
-            (self.encoded.replace("%3B", "%252F"), 400),
-            (self.literal.replace("memo", "other"), 200),
-            (self.literal.split(";", 1)[0] + "/anything.css", 404),
-        )
-        for target, status in cases:
-            with self.subTest(target=target):
-                response = self.request(target)
-                self.assertEqual(response.status_code, status)
-                self.assertEqual(response.headers["X-Cache"], "BYPASS")
-
-        self.assertEqual(self.request(self.encoded).status_code, 404)
-
-    def test_lowercase_encoded_semicolon_collides(self) -> None:
-        self.request(self.literal)
-        response = self.request(self.encoded.replace("%3B", "%3b"))
-        self.assertEqual((response.status_code, response.headers["X-Cache"]), (200, "HIT"))
-
-    def test_missing_raw_uri_fails_closed(self) -> None:
+    def test_missing_raw_target_fails_closed(self) -> None:
         response = self.client.get(
-            self.literal,
+            f"/briefs/{self.brief_id};profile=memo.css",
             environ_overrides={"RAW_URI": "", "REQUEST_URI": ""},
         )
-        self.assertEqual((response.status_code, response.headers["X-Cache"]), (200, "BYPASS"))
 
-    def test_absolute_form_is_rejected(self) -> None:
-        response = self.client.get(
-            self.encoded,
-            environ_overrides={"RAW_URI": f"http://evil.test{self.encoded}"},
+        self.assertEqual(response.status_code, 405)
+        self.assertNotIn("X-Origin-Cacheable", response.headers)
+
+
+class NginxConfigTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.config = (ROOT / "nginx.conf").read_text(encoding="utf-8")
+
+    def test_real_normalized_cache_key_is_used(self) -> None:
+        self.assertIn('proxy_cache_key "$scheme|$proxy_host|$uri";', self.config)
+        self.assertNotRegex(self.config, r"proxy_cache_key[^;]*\$request_uri")
+
+    def test_cache_admission_uses_the_normalized_business_route(self) -> None:
+        self.assertIn("map $uri $is_public_brief_render", self.config)
+        self.assertIn(
+            '"~^/briefs/[1-9][0-9]*;profile=memo[.]css$" 1;',
+            self.config,
         )
-        self.assertEqual((response.status_code, response.headers["X-Cache"]), (400, "BYPASS"))
+        self.assertNotIn("%3[bB]", self.config)
+        self.assertIn("map $request_uri $request_has_query", self.config)
+        self.assertIn('"GET|1|0|0|0|0|0" 0;', self.config)
+
+    def test_header_presence_is_boolean_before_cache_bypass(self) -> None:
+        self.assertIn(
+            'map "$http_cookie|$http_authorization" $request_has_private_context',
+            self.config,
+        )
+        self.assertIn("$request_has_range_or_condition", self.config)
+        self.assertIn("$request_has_cache_directive", self.config)
+        self.assertIn("proxy_cache_bypass $skip_request_cache;", self.config)
+        self.assertNotRegex(
+            self.config, r"(?m)^\s*proxy_cache_bypass[^;]*\$http_"
+        )
+
+    def test_original_target_is_forwarded_without_uri_replacement(self) -> None:
+        self.assertRegex(self.config, r"proxy_pass\s+http://origin;")
+        self.assertNotRegex(self.config, r"\b(?:rewrite|try_files)\b")
+
+    def test_only_origin_marked_200_responses_can_be_stored(self) -> None:
+        self.assertIn("proxy_cache_valid 200 10m;", self.config)
+        self.assertIn("$skip_response_cache", self.config)
+        self.assertIn("proxy_hide_header X-Origin-Cacheable;", self.config)
+
+    def test_cache_has_bounded_production_controls(self) -> None:
+        self.assertIn("keys_zone=public_briefs:16m", self.config)
+        self.assertIn("max_size=128m inactive=30m", self.config)
+        self.assertIn("proxy_cache_lock on;", self.config)
+        self.assertIn("proxy_cache_lock_timeout 5s;", self.config)
+        self.assertIn("proxy_cache_lock_age 5s;", self.config)
+        self.assertIn("proxy_connect_timeout 3s;", self.config)
+
+    def test_head_conversion_is_disabled(self) -> None:
+        self.assertIn("proxy_cache_methods GET;", self.config)
+        self.assertIn("proxy_cache_convert_head off;", self.config)
+
+    def test_internal_request_headers_are_cleared(self) -> None:
+        for name in (
+            "X-Cache",
+            "X-Edge-Trusted",
+            "X-Harper-Profile",
+            "X-Original-URL",
+            "X-Origin-Cacheable",
+            "X-Rewrite-URL",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(f'proxy_set_header {name} "";', self.config)
+
+    def test_public_and_origin_bindings_are_separated(self) -> None:
+        self.assertIn("listen 0.0.0.0:1337;", self.config)
+        self.assertIn("server 127.0.0.1:8000;", self.config)
+        supervisor = (ROOT / "supervisord.conf").read_text(encoding="utf-8")
+        self.assertIn("--bind 127.0.0.1:8000", supervisor)
+        compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn('"127.0.0.1:1337:1337"', compose)
+
+    def test_application_has_no_custom_cache(self) -> None:
+        sources = "\n".join(
+            path.read_text(encoding="utf-8") for path in (ROOT / "src").glob("*.py")
+        )
+        self.assertNotIn("cache_path", sources)
+        self.assertNotIn("get_cached", sources)
+        self.assertNotIn("set_cached", sources)
 
 
 if __name__ == "__main__":

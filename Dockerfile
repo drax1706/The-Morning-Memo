@@ -6,15 +6,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN addgroup --system app && adduser --system --ingroup app app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nginx supervisor \
+    && rm -rf /var/lib/apt/lists/* \
+    && addgroup --system app \
+    && adduser --system --ingroup app app
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
-RUN chown -R app:app /app
+RUN mkdir -p /app/run/nginx/cache /app/run/nginx/client_temp /app/run/nginx/proxy_temp \
+        /app/run/nginx/fastcgi_temp /app/run/nginx/uwsgi_temp /app/run/nginx/scgi_temp \
+    && chown -R app:app /app
 
 USER app
 EXPOSE 1337
 
-CMD ["gunicorn", "-w", "1", "--threads", "4", "--bind", "0.0.0.0:1337", "src.app:app"]
+STOPSIGNAL SIGTERM
+CMD ["/usr/bin/supervisord", "-c", "/app/supervisord.conf"]

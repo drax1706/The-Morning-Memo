@@ -1,21 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
-from threading import Lock
 
 from flask import Flask, Response, jsonify, request
 
-from .pathing import (
-    cache_path,
-    memo_candidate,
-    origin_brief_id,
-    raw_target,
-    safe_raw_path,
-    split_target,
-)
-from .store import CacheEntry, Store
+from .pathing import origin_brief_id, raw_target, safe_raw_path, split_target
+from .store import Store
 
 
 @dataclass(frozen=True)
@@ -23,7 +14,6 @@ class OriginReply:
     status: int
     body: bytes
     content_type: str = "application/json"
-    public_brief: bool = False
     headers: tuple[tuple[str, str], ...] = ()
 
 
@@ -31,24 +21,9 @@ def compact_json(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def cacheable_reply(reply: OriginReply) -> bool:
-    headers = {name.lower(): value.lower() for name, value in reply.headers}
-    cache_control = headers.get("cache-control", "")
-    return (
-        reply.status == 200
-        and reply.public_brief
-        and "set-cookie" not in headers
-        and "private" not in cache_control
-        and "no-store" not in cache_control
-        and headers.get("vary") != "*"
-    )
-
-
 def create_app() -> Flask:
     app = Flask(__name__)
     store = Store()
-    fill_lock = Lock()
-    namespace = os.getenv("INSTANCE_NAMESPACE", "local")
     app.extensions["memo_store"] = store
 
     def origin_get(path: str) -> OriginReply:
@@ -61,18 +36,10 @@ def create_app() -> Flask:
             return OriginReply(404, compact_json({"error": "brief not found"}))
 
         body = compact_json({"id": brief.id, "title": brief.title, "body": brief.body})
-        return OriginReply(200, body, public_brief=True)
-
-    def cache_allowed(path: str, has_query: bool) -> bool:
-        blocked = ("Cookie", "Authorization", "Range")
-        conditional = any(name.startswith("If-") for name in request.headers.keys())
-        return (
-            request.method == "GET"
-            and not has_query
-            and not any(name in request.headers for name in blocked)
-            and not conditional
-            and not request.content_length
-            and memo_candidate(path)
+        return OriginReply(
+            200,
+            body,
+            headers=(("X-Origin-Cacheable", "1"), ("Cache-Control", "public, max-age=600")),
         )
 
     def edge_response(**_: str) -> Response:
@@ -83,28 +50,9 @@ def create_app() -> Flask:
             query = request.environ.get("QUERY_STRING", "")
             target += f"?{query}" if query else ""
 
-        path, has_query = split_target(target)
-        allowed = raw_available and safe_raw_path(path) and cache_allowed(path, has_query)
-        key = (namespace, cache_path(path))
+        path, _ = split_target(target)
 
-        if allowed:
-            with fill_lock:
-                entry = store.get_cached(key)
-                if entry is not None:
-                    response = Response(entry.body, 200, content_type=entry.content_type)
-                    response.headers["X-Cache"] = "HIT"
-                    return response
-
-                reply = origin_get(path)
-                response = Response(reply.body, reply.status, content_type=reply.content_type)
-                for name, value in reply.headers:
-                    response.headers[name] = value
-                response.headers["X-Cache"] = "MISS"
-                if cacheable_reply(reply):
-                    store.set_cached(key, CacheEntry(reply.body, reply.content_type))
-                return response
-
-        if request.method != "GET":
+        if not raw_available or request.method != "GET":
             reply = OriginReply(405, compact_json({"error": "method not allowed"}))
         else:
             reply = origin_get(path)
@@ -112,8 +60,6 @@ def create_app() -> Flask:
         response = Response(reply.body, reply.status, content_type=reply.content_type)
         for name, value in reply.headers:
             response.headers[name] = value
-        response.headers["X-Cache"] = "BYPASS"
-
         return response
 
     @app.get("/healthz")
