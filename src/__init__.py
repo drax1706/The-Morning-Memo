@@ -1,0 +1,1 @@
+"""Morning Memo challenge service."""
