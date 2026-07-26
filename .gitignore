@@ -1,7 +1,7 @@
+.pytest_cache/
+.venv/
 __pycache__/
 *.py[cod]
-.venv/
-.vscode/
-.pytest_cache/
+*.pyo
+*.pyd
 .env
-flag.txt

@@ -1,27 +1,15 @@
-FROM python:3.12-slim
+FROM python:3.12.8-slim-bookworm
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
 
-WORKDIR /app
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends nginx supervisor \
-    && rm -rf /var/lib/apt/lists/* \
-    && addgroup --system app \
-    && adduser --system --ingroup app app
+WORKDIR /srv/morning-memo
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir -r requirements.txt
 
-COPY . .
-RUN mkdir -p /app/run/nginx/cache /app/run/nginx/client_temp /app/run/nginx/proxy_temp \
-        /app/run/nginx/fastcgi_temp /app/run/nginx/uwsgi_temp /app/run/nginx/scgi_temp \
-    && chown -R app:app /app
+COPY app ./app
 
-USER app
-EXPOSE 1337
+EXPOSE 8000
 
-STOPSIGNAL SIGTERM
-CMD ["/usr/bin/supervisord", "-c", "/app/supervisord.conf"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]

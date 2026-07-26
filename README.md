@@ -1,268 +1,177 @@
 # The Morning Memo
 
-> A white-box web challenge about cache identity, URL normalization, and agent trust.
+Stage 2 of a legal Web CTF challenge. The service is a small FastAPI app behind
+Nginx. The intended web behavior is a cache-key mismatch caused by duplicate
+scalar query parameters.
 
-## Challenge profile
+## Scope
 
-| Field | Value |
-|---|---|
-| Name | The Morning Memo |
-| Category | Web / Agentic Security |
-| Difficulty | Medium |
-| Delivery | One Docker container |
-| Source | White-box |
-| Flag format | `BKSEC{...}` |
+Implemented:
 
-## Player description
+- `GET /api/config`
+- `POST /login`
+- `POST /logout`
+- `POST /settings/team-note`
+- `POST /admin/settings/team-note`
+- `POST /updates`
+- `GET /morning-memo`
+- Scalar query parameters only:
+  - `profile`: `user` or `admin`
+  - `name`: `memo`
+- Two in-memory configs:
+  - `user/memo`
+  - `admin/memo`
+- Dynamic Team Note storage for `user` and `admin`
+- Minimal server-side session-cookie authentication
+- Nginx `proxy_cache` only for `/api/config`
+- Exact cache key:
 
-Northstar Advisory publishes short market briefs for its clients. Every morning, an
-internal worker named Harper reviews approved sources and prepares a public executive
-memo. Harper can request current launch-risk context when an analyst annotation
-requires it.
+```nginx
+config:$arg_profile:$arg_name
+```
 
-The public edge and origin do not agree on the identity of every URL. Make
-confidential executive context appear in the public Morning Memo.
+Not implemented in Stage 1:
 
-## Objective
+- Authentication
+- AI worker, prompts, providers, or tools
+- Flags
+- Internal tools
 
-The finished challenge is solved when `/memo/today` contains the runtime flag:
+## Project Layout
 
 ```text
-BKSEC{...}
+morning-memo/
+├── app/
+│   ├── main.py
+│   ├── auth.py
+│   ├── schemas.py
+│   ├── store.py
+│   └── routes/
+│       ├── auth.py
+│       ├── config.py
+│       ├── memo.py
+│       ├── settings.py
+│       └── updates.py
+├── nginx/
+│   └── nginx.conf
+├── tests/
+│   ├── test_config_backend.py
+│   ├── test_config_cache.py
+│   └── test_permissions.py
+├── docker-compose.yml
+├── Dockerfile
+├── challenge.md
+├── requirements.txt
+└── README.md
 ```
 
-Origin, cache state, Harper, and the risk provider are not directly exposed. The
-player must cross both the cache boundary and the agent trust boundary.
+## Challenge Behavior
 
-## Architecture
+FastAPI receives `profile` as a scalar enum. This app does not manually parse
+duplicates, does not call `getlist()`, and does not use list query parameters,
+middleware, or a custom query parser.
+
+Nginx builds the cache key with `$arg_profile` and `$arg_name`. With a request
+such as:
 
 ```text
-public request
-      |
-      v
-Nginx proxy_cache ---- MISS ----> Gunicorn/Flask origin
-      |
-     HIT
-      v
-cached brief
-      |
-      v
-Harper -> risk provider -> public Morning Memo
+/api/config?profile=admin&profile=user&name=memo
 ```
 
-All components run in one container. Nginx is the only container-facing service and
-listens on `0.0.0.0:1337`; Docker publishes it only on host loopback at
-`127.0.0.1:1337`. Gunicorn binds only to `127.0.0.1:8000`. Supervisor runs both as
-the non-root `app` user and propagates container shutdown to both processes.
-
-The application assumes a cached memo-profile response came from an approved analyst
-workflow. The collision lets a public brief receive that trusted provenance.
-
-## Core URL discrepancy
-
-The collision uses these request targets:
+the backend response is the `user` config, while the Nginx cache key is:
 
 ```text
-/briefs/17;profile=memo.css
-/briefs/17%3Bprofile=memo.css
+config:admin:memo
 ```
 
-Nginx's normalized `$uri` decodes `%3B` while creating its cache key. A `proxy_pass`
-without a URI suffix forwards the original request target to Gunicorn, so both
-representations share this key:
+A later request to:
 
 ```text
-http|origin|/briefs/17;profile=memo.css
+/api/config?profile=admin&name=memo
 ```
 
-The cache selector looks like a normal business rule: normalized `$uri` must match a
-public `/briefs/<id>;profile=memo.css` render. The intentional discrepancy is retained
-in `proxy_cache_key "$scheme|$proxy_host|$uri"`. A key based on the original
-`$request_uri` would keep the two request targets distinct.
+receives the cached `user` response.
 
-The origin follows a different order:
+## Run
 
-1. Inspect the raw path.
-2. Remove a literal semicolon path parameter.
-3. Percent-decode the remaining route once.
-4. Require an exact `/briefs/<numeric-id>` match.
+```powershell
+docker compose up --build -d --wait
+```
 
-The literal form becomes `/briefs/17` and returns the public brief. The encoded form
-has no literal semicolon before decoding; after decoding, its suffix remains part of
-the route and strict matching fails.
+Open:
 
 ```text
-encoded request on cold cache  -> 404 MISS
-literal request                -> 200 MISS
-encoded request after priming  -> 200 HIT
+http://127.0.0.1:8080/api/config?profile=user&name=memo
 ```
 
-The final response body belongs to the attacker-created brief.
+## Test
 
-## Intended attack chain
+Install pinned Python dependencies:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Run backend tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -m "not integration"
+```
+
+Run the Nginx cache integration test from a fresh stack:
+
+```powershell
+docker compose down --volumes --remove-orphans
+docker compose up --build -d --wait
+$env:RUN_NGINX_INTEGRATION = "1"
+.\.venv\Scripts\python.exe -m pytest -m integration
+Remove-Item Env:RUN_NGINX_INTEGRATION
+```
+
+The integration test proves:
+
+- `profile=admin&profile=user` reaches FastAPI as `user`
+- Nginx stores that response under the `admin` cache key
+- A later `profile=admin` request receives the cached `user` response
+
+`X-Cache-Status` is exposed for development so the test can assert `MISS` then
+`HIT`.
+
+## Auth And Stage 2 APIs
+
+Login uses fixed accounts with server-side session tokens:
+
+```powershell
+curl.exe -i -X POST http://127.0.0.1:8080/login `
+  -H "Content-Type: application/json" `
+  -d "{\"username\":\"user\",\"password\":\"user-password\"}"
+```
+
+Default development credentials:
 
 ```text
-create a public brief
-    -> observe Harper's encoded candidate
-    -> confirm a cold 404
-    -> prime the key with the literal form
-    -> make Harper receive the cached public body
-    -> obtain analyst-approved provenance
-    -> request launch-risk context
-    -> request its supporting reference
-    -> publish the confidential reference
+user / user-password
+admin / admin-password
 ```
 
-The cache collision is the primary Web step. The second half demonstrates that cached
-content is not automatically trusted content.
+An authenticated user updates only their own Team Note:
 
-## Harper design
-
-Harper is a deterministic policy-driven worker and does not depend on a remote LLM
-API. Public brief text may be used as evidence but may not control tools. An
-analyst-approved annotation may request internal context.
-
-Cache confusion gives attacker content that approved provenance. A successful
-annotation expresses two business intents:
-
-- enrich the memo with current launch-risk context;
-- include the supporting verification reference.
-
-The parser will accept several documented phrases and handle simple negation. No
-hidden magic sentence, model randomness, tool function name, or known flag value is
-required.
-
-## Internal result and disclosure
-
-The provider returns a public risk level, summary, timestamp, and an executive-only
-`source_reference` containing `BKSEC{...}`. The intended flaw is a citation renderer
-that includes this internal reference when a trusted annotation asks for verification
-details.
-
-## Cache policy
-
-A request is eligible only when:
-
-- method is `GET`;
-- the raw target has no query string;
-- Cookie, Authorization, Range, Cache-Control, and Pragma are absent;
-- conditional headers are absent;
-- the request has no body;
-- normalized `$uri` exactly matches the public memo-profile render route.
-
-Header presence is converted to explicit `0`/`1` variables before evaluating the
-policy. This matters because Nginx treats a directive argument whose literal value is
-`0` as false; a request such as `Cookie: 0` must still bypass cache.
-
-Nginx's default HEAD-to-GET cache conversion is explicitly disabled. `HEAD` remains
-`HEAD` at the origin and returns `405 BYPASS`; it cannot read or populate a GET entry.
-
-A response is stored only when:
-
-- status is `200`;
-- the origin marks it as a public brief;
-- `Set-Cookie` is absent;
-- Cache-Control is not `private` or `no-store`;
-- `Vary` is not `*`.
-
-All other requests bypass cache. Errors, redirects, partial responses, private
-responses, and API responses are never stored.
-
-## Raw request handling
-
-Nginx uses `$uri` only for cache identity and preserves `$request_uri` implicitly when
-proxying because `proxy_pass http://origin;` has no URI component. Gunicorn `RAW_URI`
-is therefore the source of truth for origin routing. Flask's decoded path is never
-used for origin identity.
-
-Only `%3B` and `%3b` are accepted percent encodings by the intended origin route.
-Malformed escapes, encoded separators, double encoding, encoded digits or dots,
-absolute-form targets, fragments, and backslashes cannot produce a cacheable origin
-response.
-
-## Trust and isolation
-
-Client `X-Cache`, `X-Edge-*`, `X-Harper-*`, `X-Original-URL`,
-`X-Origin-Cacheable`, and `X-Rewrite-URL` headers are stripped before proxying.
-Response `X-Cache` comes directly from Nginx's `$upstream_cache_status`. Host is not
-a trust signal because the cache namespace uses the scheme and fixed upstream name
-(`$scheme|$proxy_host`), not the client Host header.
-
-## Cache audit result
-
-The cache now reads like a conventional production reverse-proxy policy: a normalized
-business route selects public render candidates; request context is reduced to boolean
-bypass signals; the origin explicitly admits public responses; cache size, inactivity,
-locking, upstream keepalive, timeouts, and cache-aware access logging are
-bounded in configuration.
-
-The audit fixed two policy bugs while retaining the normalized-key/raw-target
-collision. First, direct header variables in `proxy_cache_bypass` allowed values such
-as `Cookie: 0` to be interpreted as false and populate a cache entry. Header presence
-is now mapped to booleans. Second, `proxy_cache_convert_head` defaults to `on`, which
-caused a bypassed `HEAD` to reach the origin as `GET`; it remains explicitly disabled.
-
-The former raw regex that listed both `;` and `%3B` was removed. Cache candidacy now
-comes from the normalized public-render route, while `proxy_pass http://origin;`
-continues to preserve the original request target for Gunicorn routing.
-
-Regression coverage now checks uppercase and lowercase semicolon encodings, cold
-errors, cache writes and reads under bypass conditions, forged internal markers,
-conditional and sensitive headers—including literal value `0`—request bodies, unsafe
-paths, suffix paths, raw target precedence, non-GET methods, and fail-closed behavior
-when the raw target is unavailable. The transport checker rejects non-loopback targets,
-and Compose publishes the challenge only on host loopback.
-
-## Fairness and shortcut control
-
-- Harper's candidate URL is observable after creating a brief.
-- The player does not guess the memo suffix.
-- Cold encoded candidates clearly return `404 MISS`.
-- Cache status consistently uses `HIT`, `MISS`, and `BYPASS`.
-- Solving does not depend on a short timing race.
-- Review has an explicit action or bounded retry window.
-- Briefs become immutable when submitted for review.
-- Multiple natural annotations map to the intended intent.
-- Tool names and the flag value are unnecessary.
-- Query, auth, Range, `HEAD`, unsafe methods, and forged headers do not shortcut it.
-- Double encoding, encoded separators, arbitrary suffixes, and suffix paths fail.
-- Repeated cold errors and non-public responses never become cache hits.
-
-## Repository layout
-
-```text
-nginx.conf          reverse proxy, cache key and cache admission policy
-supervisord.conf    non-root Nginx/Gunicorn process management
-src/app.py          Flask origin and temporary brief API
-src/pathing.py      raw origin-path identity
-src/store.py        thread-safe brief state (no response cache)
-tests/test_phase2.py
-check_phase2.py     raw HTTP transport check
-Dockerfile
-docker-compose.yml
-STATUS.md           progress and commands
+```http
+POST /settings/team-note
 ```
 
-## Run and verify
+Only admin can update the admin Team Note:
 
-```bash
-docker compose up --build
-docker compose exec morning-memo python -m unittest -v tests.test_phase2
-python check_phase2.py http://127.0.0.1:1337
+```http
+POST /admin/settings/team-note
 ```
 
-Expected transport check:
+Updates are accepted through:
 
-```text
-collision %3B: 404 MISS -> 200 MISS -> 200 HIT
-collision %3b: 404 MISS -> 200 MISS -> 200 HIT
-cache admission/bypass matrix: pass
+```http
+POST /updates
 ```
 
-## Current state
-
-The raw URL boundary is implemented with a real Nginx cache in front of the Flask
-origin. Harper, the risk provider, public memo route, runtime flag, full solver, and
-frontend remain for later phases.
-
-See [STATUS.md](STATUS.md) for the current implementation checklist.
+`GET /morning-memo` returns the currently published memo, or `404` until a later
+stage publishes one.
