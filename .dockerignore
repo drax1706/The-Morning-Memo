@@ -7,4 +7,6 @@ __pycache__
 *.pyd
 .env
 README.md
+challenge.md
+scripts
 tests

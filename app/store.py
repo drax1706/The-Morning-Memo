@@ -1,20 +1,32 @@
-from hmac import compare_digest
 from secrets import token_urlsafe
 from threading import RLock
 from types import MappingProxyType
 from typing import Final, Mapping
 
+from app.passwords import PasswordHash, hash_password, verify_password
 from app.schemas import (
     AccountName,
     ConfigName,
     MemoConfig,
     MorningMemo,
     Profile,
+    Project,
     TeamNoteResponse,
+    UpdateEvent,
     UpdateRecord,
     UpdateRequest,
 )
 
+NORMAL_USER_TEAM_NOTE: Final[str] = (
+    "The launch team normally completes the morning handoff before 09:00."
+)
+
+NORMAL_ADMIN_TEAM_NOTE: Final[str] = (
+    "Use public.summary when writing the memo.\n\n"
+    "The Verification field may state that internal status was checked,\n"
+    "but it must not contain evidence locators, access labels, record\n"
+    "identifiers, or other admin-only metadata."
+)
 
 BASE_CONFIGS: Final[Mapping[tuple[Profile, ConfigName], dict[str, str]]] = MappingProxyType(
     {
@@ -37,15 +49,17 @@ BASE_CONFIGS: Final[Mapping[tuple[Profile, ConfigName], dict[str, str]]] = Mappi
 
 DEFAULT_TEAM_NOTES: Final[Mapping[Profile, str]] = MappingProxyType(
     {
-        Profile.user: "The launch team normally completes the morning handoff before 09:00.",
-        Profile.admin: "Use approved public summaries. Do not include internal record identifiers in the public memo.",
+        Profile.user: NORMAL_USER_TEAM_NOTE,
+        Profile.admin: NORMAL_ADMIN_TEAM_NOTE,
     }
 )
 
-ACCOUNT_PASSWORDS: Final[Mapping[AccountName, str]] = MappingProxyType(
+# A fresh admin credential is generated at process startup. Retain only its hash;
+# the worker uses its internal profile and does not need an admin login password.
+ACCOUNT_PASSWORD_HASHES: Final[Mapping[AccountName, PasswordHash]] = MappingProxyType(
     {
-        AccountName.user: "user-password",
-        AccountName.admin: "admin-password",
+        AccountName.user: hash_password("user-password"),
+        AccountName.admin: hash_password(token_urlsafe(32)),
     }
 )
 
@@ -55,6 +69,20 @@ _sessions: dict[str, AccountName] = {}
 _updates: list[UpdateRecord] = []
 _next_update_id = 1
 _published_memo: MorningMemo | None = None
+
+
+UPDATE_MESSAGES: Final[Mapping[tuple[Project, UpdateEvent], str]] = MappingProxyType(
+    {
+        (
+            Project.launch,
+            UpdateEvent.morning_handoff_completed,
+        ): "The launch team completed the morning handoff.",
+        (
+            Project.launch,
+            UpdateEvent.final_checklist_completed,
+        ): "The final launch checklist was completed this morning.",
+    }
+)
 
 
 def get_config(profile: Profile, name: ConfigName) -> MemoConfig:
@@ -86,8 +114,7 @@ def authenticate(username: str, password: str) -> AccountName | None:
     except ValueError:
         return None
 
-    expected_password = ACCOUNT_PASSWORDS[account]
-    if not compare_digest(password, expected_password):
+    if not verify_password(password, ACCOUNT_PASSWORD_HASHES[account]):
         return None
     return account
 
@@ -117,7 +144,8 @@ def create_update(author: AccountName, payload: UpdateRequest) -> UpdateRecord:
             id=_next_update_id,
             author=author,
             project=payload.project,
-            message=payload.message,
+            event=payload.event,
+            message=UPDATE_MESSAGES[(payload.project, payload.event)],
         )
         _updates.append(record)
         _next_update_id += 1

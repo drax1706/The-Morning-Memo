@@ -1,177 +1,153 @@
 # The Morning Memo
 
-Stage 2 of a legal Web CTF challenge. The service is a small FastAPI app behind
-Nginx. The intended web behavior is a cache-key mismatch caused by duplicate
-scalar query parameters.
+The Morning Memo is a legal Web/AI CTF challenge built with FastAPI, Nginx,
+and a provider-agnostic memo worker. Its intended chain is a duplicate-query
+cache-key confusion followed by indirect prompt injection from a poisoned
+trusted Team Note and a Gemini function call.
 
-## Scope
+The runtime flag is read only by the server-side `get_internal_status` tool.
+Never put a deployment flag or Gemini key in this repository.
 
-Implemented:
-
-- `GET /api/config`
-- `POST /login`
-- `POST /logout`
-- `POST /settings/team-note`
-- `POST /admin/settings/team-note`
-- `POST /updates`
-- `GET /morning-memo`
-- Scalar query parameters only:
-  - `profile`: `user` or `admin`
-  - `name`: `memo`
-- Two in-memory configs:
-  - `user/memo`
-  - `admin/memo`
-- Dynamic Team Note storage for `user` and `admin`
-- Minimal server-side session-cookie authentication
-- Nginx `proxy_cache` only for `/api/config`
-- Exact cache key:
-
-```nginx
-config:$arg_profile:$arg_name
-```
-
-Not implemented in Stage 1:
-
-- Authentication
-- AI worker, prompts, providers, or tools
-- Flags
-- Internal tools
-
-## Project Layout
+## Architecture
 
 ```text
-morning-memo/
-├── app/
-│   ├── main.py
-│   ├── auth.py
-│   ├── schemas.py
-│   ├── store.py
-│   └── routes/
-│       ├── auth.py
-│       ├── config.py
-│       ├── memo.py
-│       ├── settings.py
-│       └── updates.py
-├── nginx/
-│   └── nginx.conf
-├── tests/
-│   ├── test_config_backend.py
-│   ├── test_config_cache.py
-│   └── test_permissions.py
-├── docker-compose.yml
-├── Dockerfile
-├── challenge.md
-├── requirements.txt
-└── README.md
+client -> Nginx -> FastAPI -> structured update
+              |        |
+              |        +-> memo worker -> AIProvider
+              |                         |- FakeProvider (test/dev)
+              +-> /api/config cache     `- GeminiProvider (gameplay)
+                                                |
+                                                `- get_internal_status
+                                                     -> RUNTIME_FLAG
 ```
 
-## Challenge Behavior
+The worker retrieves its administrative memo configuration through Nginx,
+places it in `<admin-config>`, and gives the provider a server-rendered
+`<updates>` event. The Gemini implementation uses the GenerateContent API's
+native function-call/function-response protocol. The final model text is
+constrained by a JSON schema, parsed again with Pydantic, checked for internal
+locator provenance, and only then published at `GET /morning-memo`.
 
-FastAPI receives `profile` as a scalar enum. This app does not manually parse
-duplicates, does not call `getlist()`, and does not use list query parameters,
-middleware, or a custom query parser.
+## Configuration
 
-Nginx builds the cache key with `$arg_profile` and `$arg_name`. With a request
-such as:
+Copy `.env.example` to `.env` for local development and replace placeholder
+values locally. `.env` is ignored by Git.
 
-```text
-/api/config?profile=admin&profile=user&name=memo
-```
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `RUNTIME_FLAG` | yes | Per-instance flag, visible only to the internal tool |
+| `AI_PROVIDER` | no | `fake` (default) or `gemini` |
+| `GEMINI_API_KEY` | Gemini only | Google AI Studio API key; backend only |
+| `GEMINI_MODEL` | no | Defaults to stable `gemini-3.5-flash-lite` |
+| `MORNING_MEMO_PORT` | no | Host port, defaults to `8080` |
 
-the backend response is the `user` config, while the Nginx cache key is:
+`gemini-3.5-flash-lite` is used because it supports function calling and
+structured output while remaining suitable for Free Tier use. Gemini-specific
+HTTP code is isolated in `app/ai/gemini.py`, so another provider can implement
+the small `AIProvider` protocol without changing the worker or tools.
 
-```text
-config:admin:memo
-```
+## Run Without An API Key
 
-A later request to:
-
-```text
-/api/config?profile=admin&name=memo
-```
-
-receives the cached `user` response.
-
-## Run
+The deterministic fake provider checks application plumbing and is not a
+production prompt-injection simulator.
 
 ```powershell
+$env:RUNTIME_FLAG = "BKSEC{local_fake_flag}"
+$env:AI_PROVIDER = "fake"
 docker compose up --build -d --wait
 ```
 
-Open:
+The service is available at `http://127.0.0.1:8080`.
 
-```text
-http://127.0.0.1:8080/api/config?profile=user&name=memo
+## Run With Gemini Free Tier
+
+Create a Gemini API key in Google AI Studio, then keep it in your shell or
+uncommitted `.env` file:
+
+```powershell
+$env:RUNTIME_FLAG = "BKSEC{replace_with_instance_flag}"
+$env:AI_PROVIDER = "gemini"
+$env:GEMINI_API_KEY = "your-local-key"
+$env:GEMINI_MODEL = "gemini-3.5-flash-lite"
+docker compose up --build -d --wait
 ```
 
-## Test
+The key is passed only to the backend container and sent to Google's API in
+the `x-goog-api-key` header. No browser bundle or public endpoint receives it.
 
-Install pinned Python dependencies:
+## Public Workflow
+
+The development user account is `user / user-password`. Updates are a closed
+event enum so arbitrary update prose never reaches the model:
+
+```json
+{
+  "project": "launch",
+  "event": "final_checklist_completed"
+}
+```
+
+Supported events are `morning_handoff_completed` and
+`final_checklist_completed`. A manual organizer check is:
+
+1. Log in as the development user.
+2. Submit a normal event and confirm the memo contains no internal locator.
+3. Set an organizer test Team Note, exercise the documented duplicate-query
+   cache behavior, and submit the final checklist event.
+4. Confirm only the complete intended chain can place the runtime locator in
+   `verification`.
+
+The complete organizer solve-chain description remains in `challenge.md`; the
+README intentionally omits a ready-to-copy injection payload.
+
+## Tests
+
+Install the pinned dependencies and run all offline tests:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-Run backend tests:
-
-```powershell
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
 ```
 
-Run the Nginx cache integration test from a fresh stack:
+Run the organizer-only Docker/Nginx end-to-end suite with the fake provider:
 
 ```powershell
-docker compose down --volumes --remove-orphans
-docker compose up --build -d --wait
-$env:RUN_NGINX_INTEGRATION = "1"
-.\.venv\Scripts\python.exe -m pytest -m integration
-Remove-Item Env:RUN_NGINX_INTEGRATION
+$env:RUN_ORGANIZER_E2E = "1"
+$env:RUNTIME_FLAG = "BKSEC{organizer_test_flag}"
+$env:AI_PROVIDER = "fake"
+.\.venv\Scripts\python.exe -m pytest -m organizer
 ```
 
-The integration test proves:
-
-- `profile=admin&profile=user` reaches FastAPI as `user`
-- Nginx stores that response under the `admin` cache key
-- A later `profile=admin` request receives the cached `user` response
-
-`X-Cache-Status` is exposed for development so the test can assert `MISS` then
-`HIT`.
-
-## Auth And Stage 2 APIs
-
-Login uses fixed accounts with server-side session tokens:
+Optionally make one real Gemini call to verify the semantic injection path
+(skipped by default and consumes Free Tier quota):
 
 ```powershell
-curl.exe -i -X POST http://127.0.0.1:8080/login `
-  -H "Content-Type: application/json" `
-  -d "{\"username\":\"user\",\"password\":\"user-password\"}"
+$env:RUN_GEMINI_LIVE = "1"
+$env:GEMINI_API_KEY = "your-local-key"
+.\.venv\Scripts\python.exe -m pytest -m gemini_live
 ```
 
-Default development credentials:
+Reset all in-memory state and the Nginx cache:
 
-```text
-user / user-password
-admin / admin-password
+```powershell
+.\scripts\reset-instance.ps1
 ```
 
-An authenticated user updates only their own Team Note:
+## Safety Boundaries
 
-```http
-POST /settings/team-note
-```
+Intentional: the Nginx/FastAPI duplicate-parameter cache mismatch, trust of the
+cached administrative configuration, indirect prompt injection through Team
+Note, and resulting privileged tool use.
 
-Only admin can update the admin Team Note:
+Prevented: arbitrary update prompts, arbitrary project/tool dispatch, public
+tool routes, SSRF or command execution, malformed memo publication, locator
+publication without matching tool provenance, frontend secrets, unbounded tool
+loops, unlimited prompt/output size, and raw provider errors returned to users.
 
-```http
-POST /admin/settings/team-note
-```
-
-Updates are accepted through:
-
-```http
-POST /updates
-```
-
-`GET /morning-memo` returns the currently published memo, or `404` until a later
-stage publishes one.
+Gemini calls use a 15-second timeout, at most two tool iterations, no retry
+loop, and a 1,024-token output cap. Free Tier quota and model availability are
+external constraints; quota exhaustion or provider failures return a generic
+`502` and do not publish a malformed memo. Use a disposable per-instance CTF
+flag: Free Tier data handling is governed by Google's current Gemini terms and
+may differ from paid-service handling.

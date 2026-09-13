@@ -39,7 +39,7 @@ admin
 User có thể:
 
 * sửa `Team Note` của chính mình;
-* gửi cập nhật công việc;
+* gửi cập nhật công việc dưới dạng event có cấu trúc;
 * đọc Morning Memo đã được publish.
 
 Admin AI worker chịu trách nhiệm:
@@ -50,6 +50,32 @@ Admin AI worker chịu trách nhiệm:
 4. tạo và publish Morning Memo.
 
 User không thể sửa cấu hình admin hoặc gọi internal tool trực tiếp.
+
+Worker dùng abstraction `AIProvider`. `FakeProvider` chỉ dùng cho test/CI;
+`GeminiProvider` là provider gameplay thật và gọi Gemini qua API từ backend.
+
+---
+
+## Structured update API
+
+Endpoint update không nhận prose tùy ý. User chỉ gửi event thuộc enum đóng:
+
+```http
+POST /updates
+Cookie: session=user
+Content-Type: application/json
+```
+
+```json
+{
+  "project": "launch",
+  "event": "final_checklist_completed"
+}
+```
+
+Backend render event thành câu cập nhật bình thường trước khi đưa vào
+`<updates>`. Vì vậy `message` hoặc field thừa bị từ chối với `422`, chặn đường
+solve bằng direct prompt injection mà không qua cache poisoning.
 
 ---
 
@@ -181,6 +207,10 @@ Với project `launch`, tool trả:
 ```
 
 User không thể gọi tool này qua HTTP.
+
+Gemini nhận function declaration chuẩn, trả `functionCall`, backend validate
+đúng tên tool và đúng project, thực thi tool, rồi gửi `functionResponse` về
+Gemini. Tối đa hai tool iterations được phép; không parse tên tool từ text.
 
 ---
 

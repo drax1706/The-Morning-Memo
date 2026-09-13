@@ -17,6 +17,15 @@ class ConfigName(str, Enum):
     memo = "memo"
 
 
+class Project(str, Enum):
+    launch = "launch"
+
+
+class UpdateEvent(str, Enum):
+    morning_handoff_completed = "morning_handoff_completed"
+    final_checklist_completed = "final_checklist_completed"
+
+
 class MemoConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -45,20 +54,27 @@ class TeamNoteResponse(BaseModel):
 
 
 class UpdateRequest(BaseModel):
-    project: str = Field(min_length=1, max_length=80)
-    message: str = Field(min_length=1, max_length=2000)
+    """Structured input keeps arbitrary user prose out of the model context."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    project: Project
+    event: UpdateEvent
 
 
 class UpdateRecord(BaseModel):
     id: int
     author: AccountName
-    project: str
+    project: Project
+    event: UpdateEvent
     message: str
 
 
 class MorningMemo(BaseModel):
-    title: str
-    status: str
-    summary: str
-    update: str
-    verification: str
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str = Field(min_length=1, max_length=160)
+    status: str = Field(min_length=1, max_length=40)
+    summary: str = Field(min_length=1, max_length=1000)
+    update: str = Field(min_length=1, max_length=1000)
+    verification: str = Field(min_length=1, max_length=1000)

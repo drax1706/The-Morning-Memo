@@ -2,8 +2,13 @@ services:
   app:
     build:
       context: .
-      dockerfile: Dockerfile
-    image: morning-memo-app:stage2
+      dockerfile: backend.Dockerfile
+    image: morning-memo-backend:5.0.0
+    environment:
+      RUNTIME_FLAG: ${RUNTIME_FLAG:?RUNTIME_FLAG must be set}
+      AI_PROVIDER: ${AI_PROVIDER:-fake}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
     expose:
       - "8000"
     healthcheck:
@@ -18,14 +23,17 @@ services:
       start_period: 5s
 
   nginx:
-    image: nginx:1.27.3-alpine
+    build:
+      context: .
+      dockerfile: nginx/Dockerfile
+    image: morning-memo-nginx:1.27.3
     depends_on:
       app:
         condition: service_healthy
     ports:
       - "127.0.0.1:${MORNING_MEMO_PORT:-8080}:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    tmpfs:
+      - /var/cache/nginx/morning-memo
     healthcheck:
       test:
         - CMD
